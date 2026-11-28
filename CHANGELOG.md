@@ -4,6 +4,22 @@ This project follows semantic versioning.
 
 ## Unreleased
 
+### Fixed
+
+- `sync-local` and `register-local` no longer fail with "has no active NAS
+  reference" on a mount that hides the store's symlinks. An SMB client
+  without POSIX extensions shows a symlink created on the server's own
+  filesystem as the directory it points to. When `active/NAME` is such a
+  directory, the object is taken from the update journal's last successful
+  activation (re-rooted onto the local mount when the journal records the
+  store host's path), must lie inside `models/`, must validate for the
+  journaled commit, and must match the metadata the directory shows. The
+  directory itself is never used as the source. Both commands print which
+  object they used. A model whose journal has no successful activation is
+  refused with the remedy (re-run `modelctl update NAME` on the store host).
+  Store mutations and `list` are unchanged: they still require a real
+  symlink.
+
 ## 0.25.0
 
 ### Added

@@ -501,6 +501,20 @@ A repository id is resolved from active NAS object metadata and must match
 exactly one active model. If multiple active names select different variants of
 the same repository, pass the desired active model name instead.
 
+`sync-local NAME` also works on a mount that hides the store's symlinks. An
+SMB client without POSIX extensions shows a symlink created on the server's
+own filesystem as the directory it points to, so `active/NAME` is not a
+symlink there. In that case the object is taken from the update journal's
+last successful activation, must lie inside `models/`, must validate for the
+journaled commit, and must match the metadata the directory shows; the
+directory itself is never the source. The first progress line names the
+object used. A repository id still needs visible symlinks to be resolved, so
+pass the active model name on such a mount. A model whose update journal has
+no successful activation (stores written by very old releases) cannot be
+resolved this way: re-run `modelctl update NAME` on the store host once, or
+mount the store so the symlink is visible. `register-local` follows the same
+rule.
+
 Synchronize several models in one invocation with a queue file — a YAML list of
 model names or repository ids:
 

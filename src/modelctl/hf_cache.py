@@ -465,6 +465,101 @@ def _record_payload(
     }
 
 
+def _journaled_store_object(
+    source_layout: Layout, name: str, reference: Path
+) -> tuple[Path, dict[str, Any]]:
+    """Resolve the canonical object when ``active/NAME`` is not a symlink here.
+
+    An SMB client without POSIX extensions shows a server-side symlink as the
+    directory it points to, so a store written on the server's own filesystem
+    has no client-visible reference at all. The directory itself is never
+    trusted as the source: the object comes from the update journal's last
+    successful activation (re-rooted onto this mount when the journal records
+    the store host's path), must lie inside ``models/``, and must validate for the
+    journaled commit. The directory view only has to agree with it, which
+    rules out a journal that is ahead of or behind what is actually active.
+    """
+    # Imported here: integrity depends on catalog, which this module must not
+    # pull in at import time.
+    from .integrity import _journal_object, _latest_active_event
+    from .validation import read_metadata
+
+    remedy = (
+        f"mount the store so that active/{name} is a symlink, or re-run "
+        f"'modelctl update {name}' on the store host to record an activation"
+    )
+    try:
+        try:
+            source, commit = _journal_object(source_layout, name)
+        except ModelctlError:
+            # The journal records the path as the store host mounts it
+            # (/mnt/llms/models/...), and no manifest is at hand to rebuild
+            # it. Re-root the part below a models/ component onto this mount;
+            # the checks below still decide whether the result is usable.
+            event = _latest_active_event(source_layout, name)
+            commit = str(event["commit"])
+            source = _reroot_journal_object(source_layout, str(event["object"]))
+    except Exception as exc:  # noqa: BLE001 - any failure means "no reference"
+        raise ModelctlError(
+            f"model {name!r} has no active NAS reference: active/{name} is a "
+            f"directory on this mount and the update journal cannot stand in "
+            f"for the symlink ({exc}); {remedy}"
+        ) from exc
+    metadata = validate_object(source, expected_name=name, expected_commit=commit)
+    try:
+        seen = read_metadata(reference)
+    except Exception as exc:  # noqa: BLE001 - unreadable in any way
+        raise ModelctlError(
+            f"active/{name} is a directory without readable object metadata; "
+            "run 'modelctl doctor' on the store host"
+        ) from exc
+    if seen != metadata:
+        raise ModelctlError(
+            f"active/{name} does not match the journaled object {source}; "
+            "run 'modelctl doctor' on the store host"
+        )
+    return source, metadata
+
+
+def _reroot_journal_object(source_layout: Layout, recorded: str) -> Path:
+    """Map a journaled object path from the store host's mount onto this one.
+
+    The part below a ``models`` component is joined under this mount's
+    ``models/``. A repository may itself be called ``models``, so every such
+    component is tried, outermost first. A candidate counts only when it
+    exists and resolves inside this store's ``models/``.
+    """
+    models = source_layout.models.resolve(strict=True)
+    parts = PurePosixPath(recorded).parts
+    for index, part in enumerate(parts):
+        if part != "models":
+            continue
+        tail = parts[index + 1 :]
+        if not tail or ".." in tail:
+            continue
+        try:
+            candidate = models.joinpath(*tail).resolve(strict=True)
+            candidate.relative_to(models)
+        except (OSError, ValueError):
+            continue
+        if candidate != models:
+            return candidate
+    raise ModelctlError(
+        f"journal object {recorded} is not inside the managed model store"
+    )
+
+
+def _directory_reference_note(source_root: Path, name: str, source: Path) -> str | None:
+    """The progress line that says a journaled object stood in for a hidden
+    symlink (None when the reference is an ordinary symlink)."""
+    if Layout(source_root).active_path(name).is_symlink():
+        return None
+    return (
+        f"active/{name} is not a symlink on this mount; "
+        f"using the journaled object {source}"
+    )
+
+
 def _active_store_object(source_root: Path, name: str) -> tuple[Path, dict[str, Any]]:
     """Resolve an active store object exactly like ``sync-local`` does.
 
@@ -475,14 +570,19 @@ def _active_store_object(source_root: Path, name: str) -> tuple[Path, dict[str, 
     validate_name(name)
     source_layout = Layout(source_root)
     reference = source_layout.active_path(name)
-    if not reference.is_symlink():
+    if reference.is_symlink():
+        try:
+            source = reference.resolve(strict=True)
+            source.relative_to(source_layout.models.resolve(strict=True))
+        except (OSError, ValueError) as exc:
+            raise ModelctlError(
+                "active NAS reference escapes the models directory"
+            ) from exc
+        metadata = validate_object(source, expected_name=name)
+    elif reference.is_dir():
+        source, metadata = _journaled_store_object(source_layout, name, reference)
+    else:
         raise ModelctlError(f"model {name!r} has no active NAS reference")
-    try:
-        source = reference.resolve(strict=True)
-        source.relative_to(source_layout.models.resolve(strict=True))
-    except (OSError, ValueError) as exc:
-        raise ModelctlError("active NAS reference escapes the models directory") from exc
-    metadata = validate_object(source, expected_name=name)
     commit = str(metadata.get("commit", ""))
     if not _COMMIT_RE.fullmatch(commit):
         raise ValidationError(
@@ -512,6 +612,9 @@ def sync_cache(
     validate_name(name)
     cache = canonical_cache(cache_dir)
     source, metadata = _active_store_object(source_root, name)
+    note = _directory_reference_note(source_root, name, source)
+    if progress is not None and note is not None:
+        progress(f"sync-local: {note}")
     commit = str(metadata["commit"])
     expected = [ExpectedFile.from_dict(item) for item in metadata["files"]]
     files = _store_file_etags(source, metadata)
@@ -930,6 +1033,9 @@ def register_local_cache(
     """
     cache = canonical_cache(cache_dir)
     source, metadata = _active_store_object(source_root, name)
+    note = _directory_reference_note(source_root, name, source)
+    if note is not None:
+        _report(progress, f"register-local: {note}")
     repo = str(metadata["repo"])
     commit = str(metadata["commit"])
     files = _store_file_etags(source, metadata)

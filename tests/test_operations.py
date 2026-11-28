@@ -597,6 +597,254 @@ def test_local_sync_publishes_hf_cache_and_updates_record_last(
     ]
 
 
+def _hide_active_symlink(nas: Path, name: str = "demo") -> Path:
+    """Make ``active/NAME`` look the way an SMB client without POSIX
+    extensions sees a server-side symlink: a directory holding the object's
+    files. Returns the canonical object the symlink pointed to."""
+    reference = nas / "active" / name
+    canonical = reference.resolve(strict=True)
+    reference.unlink()
+    shutil.copytree(canonical, reference, symlinks=True)
+    return canonical
+
+
+def _copying_rsync(sources):
+    def fake_rsync(command, check):
+        source = Path(command[-2].removesuffix("/"))
+        destination = Path(command[-1].removesuffix("/"))
+        sources.append(source)
+        destination.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / "config.json", destination / "config.json")
+
+    return fake_rsync
+
+
+def _demo_store(tmp_path) -> Path:
+    nas = tmp_path / "nas"
+    update_model(
+        nas,
+        _manifest(),
+        api=FakeApi("d" * 40),
+        snapshot=FakeSnapshot({"config.json": b"data"}),
+    )
+    return nas
+
+
+def test_local_sync_uses_the_journaled_object_when_the_reference_is_a_directory(
+    tmp_path,
+):
+    nas = _demo_store(tmp_path)
+    canonical = _hide_active_symlink(nas)
+    sources = []
+    progress = []
+    result = sync_local(
+        nas,
+        tmp_path / "hub",
+        "demo",
+        runner=_copying_rsync(sources),
+        progress=progress.append,
+    )
+    # The transfer reads the canonical object under models/, never active/.
+    assert sources == [canonical]
+    assert progress[0] == (
+        "sync-local: active/demo is not a symlink on this mount; "
+        f"using the journaled object {canonical}"
+    )
+    assert canonical.is_relative_to((nas / "models").resolve())
+    assert (result / "config.json").read_bytes() == b"data"
+    # The store is untouched: the directory view is still a directory.
+    assert (nas / "active" / "demo").is_dir()
+    assert not (nas / "active" / "demo").is_symlink()
+
+
+def test_local_sync_resolves_a_journal_written_under_another_mount_path(tmp_path):
+    nas = _demo_store(tmp_path)
+    canonical = _hide_active_symlink(nas)
+    journal = nas / "state" / "demo.json"
+    document = json.loads(journal.read_text())
+    for event in document["history"]:
+        if event.get("state") == "ACTIVE_ON_NAS":
+            # The store host mounts the same store at /mnt/llms.
+            event["object"] = "/mnt/llms/models" + event["object"].split("/models", 1)[1]
+    journal.write_text(json.dumps(document))
+    sources = []
+    sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == [canonical]
+
+
+def test_local_sync_refuses_a_directory_reference_without_a_journal(tmp_path):
+    nas = _demo_store(tmp_path)
+    _hide_active_symlink(nas)
+    (nas / "state" / "demo.json").unlink()
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync([]))
+    assert not (tmp_path / "hub" / "models--org--demo").exists()
+
+
+def test_local_sync_refuses_a_directory_that_differs_from_the_journaled_object(
+    tmp_path,
+):
+    nas = _demo_store(tmp_path)
+    _hide_active_symlink(nas)
+    # A stray copy that is not what the journal says is active must never be
+    # used, and must not let the journaled object be used in its name.
+    metadata = nas / "active" / "demo" / ".modelctl.json"
+    document = json.loads(metadata.read_text())
+    document["revision"] = "someone-elses-copy"
+    metadata.write_text(json.dumps(document))
+    sources = []
+    with pytest.raises(ModelctlError, match="does not match the journaled object"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == []
+
+
+def test_local_sync_refuses_a_journal_object_outside_the_store(tmp_path):
+    nas = _demo_store(tmp_path)
+    _hide_active_symlink(nas)
+    outside = tmp_path / "outside" / "models" / "org" / "demo" / "x"
+    outside.mkdir(parents=True)
+    journal = nas / "state" / "demo.json"
+    document = json.loads(journal.read_text())
+    for event in document["history"]:
+        if event.get("state") == "ACTIVE_ON_NAS":
+            event["object"] = str(outside)
+            event["commit"] = "e" * 40  # no object exists for this commit
+    journal.write_text(json.dumps(document))
+    sources = []
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == []
+
+
+def _rewrite_activation(nas: Path, **changes) -> None:
+    journal = nas / "state" / "demo.json"
+    document = json.loads(journal.read_text())
+    for event in document["history"]:
+        if event.get("state") == "ACTIVE_ON_NAS":
+            event.update(changes)
+    journal.write_text(json.dumps(document))
+
+
+def _recorded_object(nas: Path) -> str:
+    document = json.loads((nas / "state" / "demo.json").read_text())
+    return next(
+        event["object"]
+        for event in reversed(document["history"])
+        if event.get("state") == "ACTIVE_ON_NAS"
+    )
+
+
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        "/mnt/llms/models/../../outside/models/org/demo/x",  # traversal in the tail
+        "/mnt/llms/store/org/demo/x",  # no models component
+        "org/demo/x",  # relative, no models component
+        "/mnt/llms/models",  # nothing below models/
+    ],
+)
+def test_local_sync_refuses_journal_paths_that_cannot_be_rerooted(tmp_path, recorded):
+    nas = _demo_store(tmp_path)
+    _hide_active_symlink(nas)
+    _rewrite_activation(nas, object=recorded)
+    sources = []
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == []
+
+
+def test_local_sync_refuses_a_rerooted_path_that_leaves_the_store_through_a_symlink(
+    tmp_path,
+):
+    nas = _demo_store(tmp_path)
+    canonical = _hide_active_symlink(nas)
+    # A complete copy of the object outside the store, reached through a
+    # symlink planted under models/: it validates, so only the confinement
+    # check can refuse it.
+    outside = tmp_path / "outside" / "object"
+    shutil.copytree(canonical, outside, symlinks=True)
+    (nas / "models" / "evil").symlink_to(outside)
+    _rewrite_activation(nas, object="/mnt/llms/models/evil")
+    sources = []
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == []
+
+
+def test_local_sync_refuses_a_journal_that_is_behind_the_active_object(tmp_path):
+    nas = _demo_store(tmp_path)
+    old_object = _recorded_object(nas)
+    # A second revision is activated, then the journal is rolled back to the
+    # first: both objects exist and validate, but active/ shows the second.
+    update_model(
+        nas,
+        _manifest(),
+        api=FakeApi("e" * 40),
+        snapshot=FakeSnapshot({"config.json": b"newer"}),
+    )
+    assert Path(old_object).is_dir()
+    _hide_active_symlink(nas)
+    _rewrite_activation(nas, object=old_object, commit="d" * 40)
+    sources = []
+    with pytest.raises(ModelctlError, match="does not match the journaled object"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == []
+
+
+def test_local_sync_reroots_below_the_right_models_component(tmp_path):
+    nas = tmp_path / "nas"
+    update_model(
+        nas,
+        _manifest(repo="org/models"),
+        api=FakeApi("d" * 40),
+        snapshot=FakeSnapshot({"config.json": b"data"}),
+    )
+    canonical = _hide_active_symlink(nas)
+    recorded = _recorded_object(nas)
+    _rewrite_activation(
+        nas, object="/mnt/llms/models" + recorded.split("/models", 1)[1]
+    )
+    sources = []
+    sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync(sources))
+    assert sources == [canonical]
+
+
+def test_local_sync_reports_unreadable_directory_metadata_plainly(tmp_path):
+    nas = _demo_store(tmp_path)
+    _hide_active_symlink(nas)
+    (nas / "active" / "demo" / ".modelctl.json").write_text("[]")
+    with pytest.raises(ModelctlError, match="without readable object metadata"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync([]))
+
+
+def test_register_local_uses_the_journaled_object_when_the_reference_is_a_directory(
+    tmp_path,
+):
+    nas = _demo_store(tmp_path)
+    cache = tmp_path / "hub"
+    # A cache that already holds the model, as a finished sync leaves it.
+    sync_local(nas, cache, "demo", runner=_copying_rsync([]))
+    canonical = _hide_active_symlink(nas)
+    progress = []
+    registration = register_local(nas, cache, "demo", progress=progress.append)
+    assert registration.name == "demo"
+    assert progress[0] == (
+        "register-local: active/demo is not a symlink on this mount; "
+        f"using the journaled object {canonical}"
+    )
+    # Without a journal the adoption is refused, not guessed.
+    (nas / "state" / "demo.json").unlink()
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        register_local(nas, cache, "demo")
+
+
+def test_local_sync_still_reports_a_missing_reference(tmp_path):
+    nas = _demo_store(tmp_path)
+    (nas / "active" / "demo").unlink()
+    with pytest.raises(ModelctlError, match="has no active NAS reference"):
+        sync_local(nas, tmp_path / "hub", "demo", runner=_copying_rsync([]))
+
+
 def test_register_local_publishes_record_without_transfer(tmp_path, monkeypatch):
     nas, cache = tmp_path / "nas", tmp_path / "cache"
     update_model(
