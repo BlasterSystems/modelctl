@@ -4,6 +4,8 @@ This project follows semantic versioning.
 
 ## Unreleased
 
+## 0.26.0
+
 ### Added
 
 - `push --transport rsyncd` moves the bulk data off ssh. The handshake, the
