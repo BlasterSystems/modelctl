@@ -722,9 +722,16 @@ modelctl push qwen3-8b-vllm --transport rsyncd --jobs 8 \
   directory, behind a random per-transfer secret that travels over ssh. The
   listener stops when the push ends, is cancelled, or loses its ssh session.
 - **The data is not encrypted in transit.** Use it only on a network you
-  control end to end, such as a point-to-point fabric cable. What arrives is
-  still verified by `receive-cache` before anything is published.
-- A remote with an older modelctl is pushed to over ssh, with a message.
+  control end to end, such as a point-to-point fabric cable.
+- Only the repository files travel that way. The object metadata and the
+  retained ETags that `receive-cache` uses to verify those files are sent
+  over ssh afterwards, once the listener is closed, so what gets published is
+  checked against values the unencrypted path could not alter.
+- A remote with an older modelctl, or one where the listener cannot be opened
+  (no free port, rsync will not start), is pushed to over ssh, with a message.
+  A firewall that blocks ports 18730-18793 between the two hosts makes the
+  push fail instead: open the range or stay on `--transport ssh`.
+- A daemon started by root keeps root as its user, as an ssh push would.
 
 #### receive-listen
 
