@@ -700,13 +700,45 @@ rsync streams into the same staging directory — the effective fix for
 many-file models over fast fabrics. Repeating `--host` (one per fabric
 interface, for example the two ConnectX-7 links) distributes those streams
 round-robin over all of them, roughly doubling aggregate throughput when a
-node exposes multiple links.
+node exposes multiple links. Streams are balanced by size, largest file
+first, so they finish together.
+
+##### Faster transport: `--transport rsyncd`
+
+Over ssh, each stream is limited by one CPU core doing the encryption. On a
+fast private link that leaves most of the link unused. `--transport rsyncd`
+keeps the handshake, the staging preparation and the final validation on ssh
+and moves only the bulk data to a one-shot rsync daemon:
+
+```bash
+modelctl push qwen3-8b-vllm --transport rsyncd --jobs 8 \
+  --host operator@10.100.118.1 --host operator@10.100.119.1
+```
+
+- Every `--host` must be an IP address. The remote listens on exactly those
+  addresses and accepts connections only from the address this host routes
+  to them from.
+- The remote serves one write-only module rooted at this transfer's staging
+  directory, behind a random per-transfer secret that travels over ssh. The
+  listener stops when the push ends, is cancelled, or loses its ssh session.
+- **The data is not encrypted in transit.** Use it only on a network you
+  control end to end, such as a point-to-point fabric cable. What arrives is
+  still verified by `receive-cache` before anything is published.
+- A remote with an older modelctl is pushed to over ssh, with a message.
+
+#### receive-listen
+
+`receive-listen` is the remote data half of `--transport rsyncd`, normally
+invoked over ssh by `push`. It reads the transfer secret from stdin, prints
+one JSON line with the ports it listens on (18730-18793), and exits when
+stdin closes. It refuses wildcard addresses and any staging path that is not
+a modelctl staging directory of the cache.
 
 #### receive-cache
 
 `receive-cache` is the remote half, normally invoked over ssh by `push`.
 `receive-cache --probe NAME` prints the read-only JSON handshake
-(`{"proto": 1, "cache": ...}`) without mutating anything. A standalone
+(`{"proto": 1, "cache": ..., "transports": [...]}`) without mutating anything. A standalone
 `receive-cache NAME --staging PATH` validates and publishes a directory that
 rsync left behind, which is useful for manual inspection or reviewing a
 manually placed transfer before committing it.

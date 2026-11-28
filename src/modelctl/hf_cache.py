@@ -1154,7 +1154,9 @@ def receive_staged_cache(
     validate_name(name)
     cache = canonical_cache(cache_dir)
     if probe:
-        return {"proto": RECEIVE_PROTO, "cache": str(cache)}
+        # ``transports`` lists the data paths this host can receive on;
+        # older pushers ignore the key.
+        return {"proto": RECEIVE_PROTO, "cache": str(cache), "transports": ["ssh", "rsyncd"]}
     if staging is None:
         raise ModelctlError(
             "receive-cache requires --staging; normally invoked by 'modelctl push'"

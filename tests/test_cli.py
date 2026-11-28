@@ -1208,7 +1208,11 @@ def test_receive_cache_probe_prints_json(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     assert run(["receive-cache", "--probe", "demo"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload == {"proto": 1, "cache": str(tmp_path / "hub")}
+    assert payload == {
+        "proto": 1,
+        "cache": str(tmp_path / "hub"),
+        "transports": ["ssh", "rsyncd"],
+    }
 
 
 def test_list_local_warns_and_skips_broken_registration(

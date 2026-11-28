@@ -4,6 +4,26 @@ This project follows semantic versioning.
 
 ## Unreleased
 
+### Added
+
+- `push --transport rsyncd` moves the bulk data off ssh. The handshake, the
+  staging preparation and the final validation stay on ssh; the data goes to
+  a one-shot rsync daemon the remote opens for that transfer with the new
+  `receive-listen` command. The daemon binds only the addresses given as
+  `--host` (IP addresses are required), accepts only the pusher's address,
+  serves one write-only module rooted at the transfer's staging directory,
+  and requires a random per-transfer secret sent over ssh. It stops when the
+  push ends, is cancelled, loses its ssh session, or reaches its timeout.
+  **The data is not encrypted in transit**; it is meant for a private
+  point-to-point network. A remote on an older modelctl is pushed to over
+  ssh. `receive-cache --probe` now lists the transports a host offers.
+
+### Changed
+
+- `push --jobs N` balances its streams by size, largest file first, instead
+  of dealing files out by name. One stream no longer ends up carrying most
+  of the bytes while the others sit idle.
+
 ## 0.25.1
 
 ### Fixed
