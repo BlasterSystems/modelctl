@@ -32,3 +32,13 @@ it validates all untrusted manifest values, repository paths, and resolved
 references before filesystem use. Reports about *deployed* infrastructure
 (NAS mounts, SSH hosts, inference runtimes) are out of scope here unless they
 are caused by `modelctl` behavior itself.
+
+`push --transport rsyncd` deliberately sends model data without encryption to
+a short-lived rsync daemon that `receive-listen` opens on the destination. It
+is opt-in and intended for a private point-to-point network. The daemon binds
+only the addresses it is given, accepts only the pusher's address, serves one
+write-only module rooted at the transfer's staging directory, and requires a
+per-transfer secret that travels over ssh. Confidentiality of the data on
+that network is out of scope; a way to reach the listener from another host,
+to write outside the staging directory, or to keep it alive after the push
+is in scope.

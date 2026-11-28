@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -64,7 +65,8 @@ from .operations import (
     sync_local,
     update_model,
 )
-from .remote import push_model
+from .receive_listen import DEFAULT_TIMEOUT_S, serve_receive
+from .remote import TRANSPORTS, push_model
 from .sync_queue import (
     execute_sync_queue,
     load_sync_queue,
@@ -1147,12 +1149,49 @@ throughput.""",
         help="maximum concurrent rsync streams (default: 1; raise for many-file models)",
     )
     push.add_argument(
+        "--transport",
+        choices=TRANSPORTS,
+        default="ssh",
+        help=(
+            "how the bulk data moves (default: ssh). 'rsyncd' keeps the "
+            "handshake and commit on ssh but sends the data to a one-shot "
+            "rsync daemon the remote opens for this transfer: much faster, "
+            "NOT encrypted, so only for a private point-to-point network; "
+            "every --host must then be an IP address"
+        ),
+    )
+    push.add_argument(
         "--remote-modelctl", metavar="PATH",
         help="remote modelctl executable (default: auto-discovered)",
     )
     push.add_argument(
         "--cache-dir", metavar="PATH",
         help="remote Hugging Face cache directory (default: this host's default cache path)",
+    )
+
+    listen = commands.add_parser(
+        "receive-listen",
+        help="open a one-shot rsync daemon for one incoming push on this host",
+        description=(
+            "The remote data half of 'modelctl push --transport rsyncd'. It "
+            "serves one write-only rsync module rooted at the transfer's "
+            "staging directory, on the given addresses only, to the given "
+            "peers only, behind a per-transfer secret read from stdin. It "
+            "prints one JSON line with the ports it listens on and stops when "
+            "stdin closes, on a signal, or at the timeout. The data is not "
+            "encrypted. Normally invoked over ssh by push."
+        ),
+        formatter_class=HELP_FORMATTER,
+    )
+    listen.add_argument("--staging", required=True, metavar="PATH", help="the transfer's staging directory in this host's cache")
+    listen.add_argument("--bind", action="append", required=True, metavar="IP", help="local address to listen on (repeatable); never a wildcard")
+    listen.add_argument("--allow", action="append", required=True, metavar="IP", help="peer address allowed to connect (repeatable)")
+    listen.add_argument("--streams", type=_positive_int, default=1, metavar="N", help="concurrent connections to accept (default: 1)")
+    listen.add_argument("--timeout", type=_positive_int, default=DEFAULT_TIMEOUT_S, metavar="SECONDS", help="hard lifetime of the listener")
+    listen.add_argument("--rsync", default="rsync", help="rsync executable (default: rsync)")
+    listen.add_argument(
+        "--cache-dir", metavar="PATH",
+        help="Hugging Face cache directory the staging directory belongs to",
     )
 
     receive = commands.add_parser(
@@ -1346,9 +1385,30 @@ def run(argv: list[str] | None = None) -> int:
             rsync=args.rsync,
             remote_modelctl=args.remote_modelctl,
             jobs=args.jobs,
+            transport=args.transport,
             progress=lambda message: print(message, flush=True),
         )
         print(result)
+        return 0
+
+    if args.command == "receive-listen":
+        # A closed ssh session or a cancel must tear the listener down.
+        def _stop(signum: int, frame: object) -> None:
+            raise SystemExit(128 + signum)
+
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(signum, _stop)
+        serve_receive(
+            _cache_dir(args.cache_dir),
+            Path(args.staging),
+            binds=args.bind,
+            allows=args.allow,
+            streams=args.streams,
+            timeout=args.timeout,
+            rsync=args.rsync,
+            stdin=sys.stdin,
+            stdout=sys.stdout,
+        )
         return 0
 
     if args.command == "receive-cache":

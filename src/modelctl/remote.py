@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -20,6 +24,10 @@ from .hf_cache import (
     write_transfer_file_list,
 )
 from .manifest import validate_name
+from .receive_listen import LISTEN_PROTO, RSYNC_MODULE, RSYNC_USER
+
+TRANSPORTS = ("ssh", "rsyncd")
+_LISTEN_READY_TIMEOUT_S = 60.0
 
 
 def _ssh_argv(
@@ -307,6 +315,158 @@ def _run_rsync_streams(
         ) from errors[0]
 
 
+def _balanced_chunks(names: list[str], sizes: dict[str, int], count: int) -> list[list[str]]:
+    """Split ``names`` into ``count`` streams of similar total size.
+
+    Largest file first, each into the currently lightest stream, so the
+    streams finish together instead of one carrying most of the bytes. Ties
+    fall back to the name, which keeps the split deterministic.
+    """
+    chunks: list[list[str]] = [[] for _ in range(count)]
+    totals = [0] * count
+    for name in sorted(names, key=lambda item: (-sizes.get(item, 0), item)):
+        index = min(range(count), key=lambda i: (totals[i], len(chunks[i]), i))
+        chunks[index].append(name)
+        totals[index] += sizes.get(name, 0)
+    return [sorted(chunk) for chunk in chunks]
+
+
+def _file_sizes(source: Path, names: list[str]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for name in names:
+        try:
+            sizes[name] = source.joinpath(*PurePosixPath(name).parts).stat().st_size
+        except OSError:
+            sizes[name] = 0
+    return sizes
+
+
+def _host_address(host: str) -> str:
+    """The address part of an ssh destination (``user@addr`` or ``addr``)."""
+    return host.rsplit("@", 1)[-1]
+
+
+def _local_address_for(address: str) -> str:
+    """The local address the kernel routes to ``address`` from (no packet is
+    sent: connecting a UDP socket only selects the route)."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        probe.connect((address, 9))
+        return str(probe.getsockname()[0])
+
+
+def _rsync_url(user: str, address: str, port: int, module: str) -> str:
+    literal = f"[{address}]" if ":" in address else address
+    return f"rsync://{user}@{literal}:{port}/{module}/"
+
+
+class _ListenSession:
+    """The remote ``receive-listen`` process, held open over ssh for the
+    length of one transfer. Closing it (or losing it) closes the listener."""
+
+    def __init__(self, process: Any, host: str) -> None:
+        self.process = process
+        self.host = host
+
+    def read_ready(self) -> dict[str, Any]:
+        box: dict[str, str] = {}
+
+        def _read() -> None:
+            try:
+                box["line"] = self.process.stdout.readline()
+            except (OSError, ValueError):
+                box["line"] = ""
+
+        reader = threading.Thread(target=_read, daemon=True)
+        reader.start()
+        reader.join(_LISTEN_READY_TIMEOUT_S)
+        line = box.get("line", "")
+        if not line.strip():
+            detail = ""
+            if self.process.poll() is not None and self.process.stderr is not None:
+                try:
+                    detail = self.process.stderr.read().strip()
+                except (OSError, ValueError):
+                    detail = ""
+            raise ModelctlError(
+                f"{self.host} did not open the rsyncd listener"
+                + (f": {detail}" if detail else "")
+            )
+        try:
+            payload = json.loads(line)
+        except ValueError as exc:
+            raise ModelctlError(f"{self.host} returned no valid receive-listen payload") from exc
+        if not isinstance(payload, dict) or payload.get("proto") != LISTEN_PROTO:
+            raise ModelctlError(f"{self.host} runs an incompatible modelctl receive-listen protocol")
+        return payload
+
+    def close(self) -> None:
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+        try:
+            self.process.wait(timeout=15)
+        except Exception:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except Exception:
+                self.process.kill()
+
+
+def _open_listener(
+    ssh: str,
+    host: str,
+    port: int | None,
+    identity: str | None,
+    modelctl_bin: str,
+    cache: Path,
+    staging: Path,
+    addresses: list[str],
+    allows: list[str],
+    streams: int,
+    secret: str,
+    popen: Callable[..., Any],
+) -> tuple[_ListenSession, dict[str, int]]:
+    remote_args = [str(modelctl_bin), "receive-listen", "--cache-dir", str(cache), "--staging", str(staging), "--streams", str(streams)]
+    for address in addresses:
+        remote_args += ["--bind", address]
+    for address in allows:
+        remote_args += ["--allow", address]
+    argv = _ssh_argv(ssh, host, port, identity, remote_args)
+    try:
+        process = popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        raise ModelctlError(f"cannot reach {host}: {exc}") from exc
+    session = _ListenSession(process, host)
+    try:
+        # The secret travels on the ssh channel's stdin, never on a command line.
+        process.stdin.write(secret + "\n")
+        process.stdin.flush()
+        payload = session.read_ready()
+        ports: dict[str, int] = {}
+        for entry in payload.get("listen") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("address"), str) and isinstance(entry.get("port"), int):
+                ports[str(ipaddress.ip_address(entry["address"]))] = entry["port"]
+        missing = [address for address in addresses if address not in ports]
+        if missing or payload.get("module") != RSYNC_MODULE or payload.get("user") != RSYNC_USER:
+            raise ModelctlError(f"{host} did not open a listener on {', '.join(missing) or 'the requested addresses'}")
+        return session, ports
+    except BaseException:
+        session.close()
+        raise
+
+
 def push_model(
     local_cache_dir: Path,
     name: str,
@@ -319,7 +479,10 @@ def push_model(
     remote_modelctl: str | None = None,
     jobs: int = 1,
     job_hosts: list[str] | None = None,
+    transport: str = "ssh",
     runner: Callable[..., Any] = subprocess.run,
+    popen: Callable[..., Any] = subprocess.Popen,
+    local_address: Callable[[str], str] = _local_address_for,
     progress: Callable[[str], None] | None = None,
 ) -> str:
     """Copy one model from the local Hugging Face cache into another host's
@@ -334,7 +497,16 @@ def push_model(
     staging directory, distributed round-robin over ``host`` plus
     ``job_hosts`` (useful when a node exposes several fabric interfaces).
     Interrupted transfers remain resumable in remote staging.
+
+    ``transport="rsyncd"`` keeps the handshake, preflight and commit on ssh
+    but moves the bulk data to a one-shot rsync daemon the remote opens for
+    this transfer on the stream hosts' addresses (see ``receive_listen``).
+    The data is not encrypted in transit, so it is meant for a private
+    point-to-point network; every stream host must then be an IP address. A
+    remote that does not offer the transport is pushed to over ssh.
     """
+    if transport not in TRANSPORTS:
+        raise ModelctlError(f"unknown push transport {transport!r}; use one of {', '.join(TRANSPORTS)}")
     resolved, metadata, files, commit, overlay = _cache_source(local_cache_dir, name)
     stream_hosts = [host, *(job_hosts or [])]
     if progress is not None:
@@ -361,10 +533,45 @@ def push_model(
 
         names = _push_file_list(overlay, metadata)
         stream_count = min(max(jobs, 1), len(names))
-        chunks = [names[index::stream_count] for index in range(stream_count)]
+        chunks = _balanced_chunks(names, _file_sizes(overlay, names), stream_count)
+
+        use_daemon = transport == "rsyncd"
+        if use_daemon and "rsyncd" not in (payload.get("transports") or []):
+            use_daemon = False
+            if progress is not None:
+                progress(f"push: {host} has no rsyncd transport (older modelctl); using ssh")
+        addresses: list[str] = []
+        if use_daemon:
+            for stream_host in stream_hosts:
+                address = _host_address(stream_host)
+                try:
+                    literal = ipaddress.ip_address(address)
+                except ValueError as exc:
+                    raise ModelctlError(
+                        f"--transport rsyncd needs IP addresses as hosts, got {address!r}"
+                    ) from exc
+                if str(literal) not in addresses:
+                    addresses.append(str(literal))
+
         commands: list[list[str]] = []
         list_paths: list[Path] = []
+        session: _ListenSession | None = None
+        password_path: Path | None = None
         try:
+            ports: dict[str, int] = {}
+            if use_daemon:
+                secret = secrets.token_urlsafe(48)
+                allows = list(dict.fromkeys(local_address(address) for address in addresses))
+                if progress is not None:
+                    progress(f"push: opening the rsyncd listener on {', '.join(addresses)}")
+                session, ports = _open_listener(
+                    ssh, host, port, identity, modelctl_bin, remote_cache, staging,
+                    addresses, allows, stream_count, secret, popen,
+                )
+                descriptor, password_file = tempfile.mkstemp(prefix="modelctl-push-", suffix=".secret")
+                password_path = Path(password_file)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.write(secret + "\n")
             for index, chunk in enumerate(chunks):
                 descriptor, list_path = tempfile.mkstemp(
                     prefix=f"modelctl-push-{index}-", suffix=".files"
@@ -373,37 +580,51 @@ def push_model(
                 list_paths.append(Path(list_path))
                 write_transfer_file_list(Path(list_path), chunk)
                 stream_host = stream_hosts[index % len(stream_hosts)]
-                commands.append(
-                    [
-                        rsync,
-                        "--archive",
-                        "--copy-links",
-                        "--partial",
-                        "--delete",
-                        "--human-readable",
-                        "--info=progress2",
-                        "--from0",
-                        f"--files-from={list_path}",
+                command = [
+                    rsync,
+                    "--archive",
+                    "--copy-links",
+                    "--partial",
+                    "--delete",
+                    "--human-readable",
+                    "--info=progress2",
+                    "--from0",
+                    f"--files-from={list_path}",
+                ]
+                if use_daemon:
+                    address = str(ipaddress.ip_address(_host_address(stream_host)))
+                    command += [
+                        f"--password-file={password_path}",
+                        f"{overlay}/",
+                        _rsync_url(RSYNC_USER, address, ports[address], RSYNC_MODULE),
+                    ]
+                else:
+                    command += [
                         "-e",
                         _ssh_transport(ssh, port, identity),
                         f"{overlay}/",
                         f"{stream_host}:{shlex.quote(str(staging) + '/')}",
                     ]
-                )
+                commands.append(command)
             if progress is not None:
+                via = " over rsyncd (not encrypted)" if use_daemon else ""
                 if len(commands) == 1:
                     progress(
                         f"push: transferring {len(files)} files "
-                        f"(+{len(names) - len(files)} metadata files) to {host}:{staging}"
+                        f"(+{len(names) - len(files)} metadata files) to {host}:{staging}{via}"
                     )
                 else:
                     progress(
                         f"push: transferring {len(files)} files "
                         f"(+{len(names) - len(files)} metadata files) to "
-                        f"{', '.join(stream_hosts)} with {len(commands)} rsync streams"
+                        f"{', '.join(stream_hosts)} with {len(commands)} rsync streams{via}"
                     )
             _run_rsync_streams(commands, runner, host)
         finally:
+            if session is not None:
+                session.close()
+            if password_path is not None:
+                password_path.unlink(missing_ok=True)
             for list_path in list_paths:
                 list_path.unlink(missing_ok=True)
 
