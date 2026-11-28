@@ -4,6 +4,8 @@ This project follows semantic versioning.
 
 ## Unreleased
 
+## 0.25.1
+
 ### Fixed
 
 - `sync-local` and `register-local` no longer fail with "has no active NAS
