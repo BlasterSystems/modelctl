@@ -401,12 +401,14 @@ class _ListenSession:
         return payload
 
     def close(self) -> None:
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            try:
-                if stream is not None:
-                    stream.close()
-            except (OSError, ValueError):
-                pass
+        """End the lease. Closing stdin is the signal; the remote then stops
+        its daemons and exits. The output pipes are closed only after the
+        process is gone, so a reader blocked on them cannot hold this up."""
+        try:
+            if self.process.stdin is not None:
+                self.process.stdin.close()
+        except (OSError, ValueError):
+            pass
         try:
             self.process.wait(timeout=15)
         except Exception:
@@ -415,6 +417,16 @@ class _ListenSession:
                 self.process.wait(timeout=5)
             except Exception:
                 self.process.kill()
+                try:
+                    self.process.wait(timeout=5)
+                except Exception:
+                    pass
+        for stream in (self.process.stdout, self.process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _open_listener(
@@ -532,8 +544,6 @@ def push_model(
         )
 
         names = _push_file_list(overlay, metadata)
-        stream_count = min(max(jobs, 1), len(names))
-        chunks = _balanced_chunks(names, _file_sizes(overlay, names), stream_count)
 
         use_daemon = transport == "rsyncd"
         if use_daemon and "rsyncd" not in (payload.get("transports") or []):
@@ -557,21 +567,56 @@ def push_model(
         list_paths: list[Path] = []
         session: _ListenSession | None = None
         password_path: Path | None = None
+
+        def ssh_stream(list_path: Path, stream_host: str) -> list[str]:
+            return [
+                rsync,
+                "--archive",
+                "--copy-links",
+                "--partial",
+                "--delete",
+                "--human-readable",
+                "--info=progress2",
+                "--from0",
+                f"--files-from={list_path}",
+                "-e",
+                _ssh_transport(ssh, port, identity),
+                f"{overlay}/",
+                f"{stream_host}:{shlex.quote(str(staging) + '/')}",
+            ]
+
         try:
             ports: dict[str, int] = {}
             if use_daemon:
                 secret = secrets.token_urlsafe(48)
-                allows = list(dict.fromkeys(local_address(address) for address in addresses))
-                if progress is not None:
-                    progress(f"push: opening the rsyncd listener on {', '.join(addresses)}")
-                session, ports = _open_listener(
-                    ssh, host, port, identity, modelctl_bin, remote_cache, staging,
-                    addresses, allows, stream_count, secret, popen,
-                )
+                data_count = min(max(jobs, 1), len(files))
+                try:
+                    allows = list(dict.fromkeys(local_address(address) for address in addresses))
+                    if progress is not None:
+                        progress(f"push: opening the rsyncd listener on {', '.join(addresses)}")
+                    session, ports = _open_listener(
+                        ssh, host, port, identity, modelctl_bin, remote_cache, staging,
+                        addresses, allows, data_count, secret, popen,
+                    )
+                except (ModelctlError, OSError) as exc:
+                    # No listener (ports taken, no route, an rsync that will
+                    # not start): the transfer still works over ssh.
+                    use_daemon = False
+                    if progress is not None:
+                        progress(f"push: rsyncd transport unavailable ({exc}); using ssh")
+            if use_daemon:
                 descriptor, password_file = tempfile.mkstemp(prefix="modelctl-push-", suffix=".secret")
                 password_path = Path(password_file)
                 with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                     handle.write(secret + "\n")
+            # Over the daemon only the repository files travel. The object
+            # metadata and the retained ETags, which receive-cache trusts to
+            # check those files, follow over ssh once the listener is closed.
+            selected = set(files)
+            data_names = [name for name in names if name in selected] if use_daemon else names
+            trusted_names = [name for name in names if name not in selected] if use_daemon else []
+            stream_count = min(max(jobs, 1), len(data_names))
+            chunks = _balanced_chunks(data_names, _file_sizes(overlay, data_names), stream_count)
             for index, chunk in enumerate(chunks):
                 descriptor, list_path = tempfile.mkstemp(
                     prefix=f"modelctl-push-{index}-", suffix=".files"
@@ -580,32 +625,26 @@ def push_model(
                 list_paths.append(Path(list_path))
                 write_transfer_file_list(Path(list_path), chunk)
                 stream_host = stream_hosts[index % len(stream_hosts)]
-                command = [
-                    rsync,
-                    "--archive",
-                    "--copy-links",
-                    "--partial",
-                    "--delete",
-                    "--human-readable",
-                    "--info=progress2",
-                    "--from0",
-                    f"--files-from={list_path}",
-                ]
                 if use_daemon:
                     address = str(ipaddress.ip_address(_host_address(stream_host)))
-                    command += [
-                        f"--password-file={password_path}",
-                        f"{overlay}/",
-                        _rsync_url(RSYNC_USER, address, ports[address], RSYNC_MODULE),
-                    ]
+                    commands.append(
+                        [
+                            rsync,
+                            "--archive",
+                            "--copy-links",
+                            "--partial",
+                            "--delete",
+                            "--human-readable",
+                            "--info=progress2",
+                            "--from0",
+                            f"--files-from={list_path}",
+                            f"--password-file={password_path}",
+                            f"{overlay}/",
+                            _rsync_url(RSYNC_USER, address, ports[address], RSYNC_MODULE),
+                        ]
+                    )
                 else:
-                    command += [
-                        "-e",
-                        _ssh_transport(ssh, port, identity),
-                        f"{overlay}/",
-                        f"{stream_host}:{shlex.quote(str(staging) + '/')}",
-                    ]
-                commands.append(command)
+                    commands.append(ssh_stream(Path(list_path), stream_host))
             if progress is not None:
                 via = " over rsyncd (not encrypted)" if use_daemon else ""
                 if len(commands) == 1:
@@ -620,6 +659,17 @@ def push_model(
                         f"{', '.join(stream_hosts)} with {len(commands)} rsync streams{via}"
                     )
             _run_rsync_streams(commands, runner, host)
+            if use_daemon:
+                # Close the listener first, so nothing can write to staging
+                # after the trusted metadata lands.
+                if session is not None:
+                    session.close()
+                    session = None
+                descriptor, list_path = tempfile.mkstemp(prefix="modelctl-push-meta-", suffix=".files")
+                os.close(descriptor)
+                list_paths.append(Path(list_path))
+                write_transfer_file_list(Path(list_path), trusted_names)
+                _run_rsync_streams([ssh_stream(Path(list_path), host)], runner, host)
         finally:
             if session is not None:
                 session.close()

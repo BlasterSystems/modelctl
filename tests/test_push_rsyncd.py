@@ -228,6 +228,8 @@ class LocalNode:
         self.rsync_calls: list[list[str]] = []
         self.popen_calls: list[list[str]] = []
         self.processes: list[subprocess.Popen] = []
+        self.lists: dict[str, list[str]] = {}
+        self.listener_closed_before_metadata: bool | None = None
 
     @staticmethod
     def _remote(command: list[str]) -> list[str]:
@@ -237,6 +239,15 @@ class LocalNode:
     def run(self, command, **kwargs):
         if command[0] == "rsync":
             self.rsync_calls.append(command)
+            list_path = next(a.split("=", 1)[1] for a in command if a.startswith("--files-from="))
+            self.lists[list_path] = [n.decode() for n in Path(list_path).read_bytes().split(b"\0") if n]
+            if "-e" in command and self.processes:
+                self.listener_closed_before_metadata = self.processes[0].poll() is not None
+            if "-e" in command:
+                # An ssh stream: same rsync, with the "remote" path local.
+                at = command.index("-e")
+                local = command[:at] + command[at + 2 : -1] + [command[-1].split(":", 1)[1]]
+                return subprocess.run(local, check=kwargs.get("check", False), capture_output=True, text=True)
             return subprocess.run(command, check=kwargs.get("check", False), capture_output=True, text=True)
         if any(isinstance(argument, str) and "cd; for p in " in argument for argument in command):
             return SimpleNamespace(returncode=0, stdout="/usr/local/bin/modelctl\n", stderr="")
@@ -279,17 +290,37 @@ def test_push_rsyncd_end_to_end_through_a_real_daemon(tmp_path, monkeypatch):
     assert listen[listen.index("--bind") + 1] == "127.0.0.1"
     assert listen[listen.index("--allow") + 1] == "127.0.0.1"
     assert listen[listen.index("--streams") + 1] == "3"
-    assert len(node.rsync_calls) == 3
-    for call in node.rsync_calls:
+    data_calls, trusted_call = node.rsync_calls[:-1], node.rsync_calls[-1]
+    assert len(data_calls) == 3
+    for call in data_calls:
         assert "-e" not in call
         assert call[-1].startswith("rsync://modelctl@127.0.0.1:") and call[-1].endswith("/push/")
         assert any(argument.startswith("--password-file=") for argument in call)
+    # Only repository files went through the daemon. The metadata that
+    # receive-cache trusts went over ssh, last, after the listener closed.
+    def listed(call):
+        path = next(a.split("=", 1)[1] for a in call if a.startswith("--files-from="))
+        return path
+
+    assert "-e" in trusted_call and trusted_call[-1].startswith("op@127.0.0.1:")
+    assert "modelctl-push-meta-" in listed(trusted_call)
+    assert node.listener_closed_before_metadata is True
     # The secret is on no command line and its file is gone.
     secret_files = [Path(a.split("=", 1)[1]) for call in node.rsync_calls for a in call if a.startswith("--password-file=")]
     assert all(not path.exists() for path in secret_files)
     assert all("secret" not in " ".join(call).lower().replace(".secret", "") for call in node.popen_calls)
     assert any("not encrypted" in message for message in messages)
     # The listener is gone once the push returns.
+    sent = [node.lists[listed(call)] for call in data_calls]
+    assert sorted(name for names in sent for name in names) == sorted(files)
+    assert sorted(node.lists[listed(trusted_call)]) == [
+        ".cache/huggingface/download/README.md.metadata",
+        ".cache/huggingface/download/big.safetensors.metadata",
+        ".cache/huggingface/download/config.json.metadata",
+        ".cache/huggingface/download/mid.safetensors.metadata",
+        ".modelctl.json",
+    ]
+    assert ["big.safetensors"] in sent  # the largest file travels alone
     port = int(node.rsync_calls[0][-1].split(":")[2].split("/")[0])
     assert node.processes[0].poll() is not None
     assert not _port_open(port)
@@ -328,7 +359,7 @@ def test_push_rsyncd_needs_ip_hosts_and_a_known_transport(tmp_path):
         push_model(cache, "demo", host="10.0.0.2", transport="ftp", runner=Offers(cache))
 
 
-def test_push_rsyncd_reports_a_remote_that_does_not_open_the_listener(tmp_path):
+def test_push_rsyncd_falls_back_to_ssh_when_no_listener_opens(tmp_path):
     cache = _local_cache(tmp_path)
 
     class Offers(FakeRunner):
@@ -342,7 +373,7 @@ def test_push_rsyncd_reports_a_remote_that_does_not_open_the_listener(tmp_path):
     class Dead:
         stdin = io.StringIO()
         stdout = io.StringIO("")
-        stderr = io.StringIO("modelctl: --bind must be a specific host address")
+        stderr = io.StringIO("modelctl: no free port in 18730-18793 on 10.0.0.2")
 
         def poll(self):
             return 2
@@ -358,12 +389,185 @@ def test_push_rsyncd_reports_a_remote_that_does_not_open_the_listener(tmp_path):
             pass
 
     fake = Offers(cache)
-    with pytest.raises(ModelctlError, match="did not open the rsyncd listener: modelctl: --bind"):
-        push_model(cache, "demo", host="10.0.0.2", transport="rsyncd", runner=fake, popen=lambda *a, **k: Dead(), local_address=lambda _a: "10.0.0.1")
+    messages: list[str] = []
+    result = push_model(cache, "demo", host="10.0.0.2", transport="rsyncd", runner=fake, popen=lambda *a, **k: Dead(), local_address=lambda _a: "10.0.0.1", progress=messages.append)
+    assert result.endswith(COMMIT)
     assert closed == [True]
-    assert not any(call[0] == "rsync" for call in fake.calls)
+    rsync_calls = [call for call in fake.calls if call[0] == "rsync"]
+    # One ordinary ssh stream carrying everything; no secret file, no daemon URL.
+    assert len(rsync_calls) == 1 and "-e" in rsync_calls[0]
+    assert not any(a.startswith("--password-file=") for a in rsync_calls[0])
+    assert any("rsyncd transport unavailable" in m and "no free port" in m and "using ssh" in m for m in messages)
+    assert list(Path(tempfile.gettempdir()).glob("modelctl-push-*.secret")) == []
 
 
 def test_probe_advertises_the_transports(tmp_path):
     cache = _local_cache(tmp_path)
     assert receive_staged_cache(cache, "demo", probe=True)["transports"] == ["ssh", "rsyncd"]
+
+
+def test_listen_rejects_odd_staging_names_and_scoped_addresses(tmp_path):
+    cache = _local_cache(tmp_path)
+    staging = _staging(cache)
+    for name in (".snapshot-x", "not-a-commit", "d" * 40, "d" * 40 + "-a b", "d" * 40 + "-x%y"):
+        odd = staging.parent / name
+        odd.mkdir()
+        with pytest.raises(ValidationError):
+            validate_listen_staging(cache, odd)
+    with pytest.raises(ValidationError):
+        validate_listen_address("fe80::1%eth0", label="--bind")
+
+
+def test_daemon_keeps_the_invoking_user_when_started_by_root(tmp_path, monkeypatch):
+    from modelctl import receive_listen
+
+    conf = receive_listen._daemon_config(tmp_path, tmp_path / "s", ["10.0.0.1"], 4, tmp_path / "secrets").read_text()
+    assert "uid =" not in conf and "pid file" not in conf
+    assert "    hosts allow = 10.0.0.1\n    hosts deny = *" in conf
+    assert "    write only = yes" in conf and "    list = no" in conf and "    munge symlinks = yes" in conf
+    monkeypatch.setattr(receive_listen.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(receive_listen.os, "getegid", lambda: 0)
+    rooted = receive_listen._daemon_config(tmp_path, tmp_path / "s", ["10.0.0.1"], 4, tmp_path / "secrets").read_text()
+    # Without this an rsync daemon started by root drops to "nobody".
+    assert "uid = 0\ngid = 0\n[push]" in rooted
+
+
+def _loopback_alias() -> bool:
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.2", 0))
+        except OSError:
+            return False
+    return True
+
+
+@needs_rsync
+@pytest.mark.skipif(not _loopback_alias(), reason="127.0.0.2 is not bindable here")
+def test_listener_serves_two_addresses_at_once(tmp_path):
+    """One --host per fabric lane: two daemons, each with its own files."""
+    cache = _local_cache(tmp_path)
+    staging = _staging(cache)
+    thread, stdin, payload, errors = _serve_in_thread(cache, staging, binds=["127.0.0.1", "127.0.0.2"], allows=["127.0.0.1", "127.0.0.2"], streams=2)
+    assert errors == [] and payload is not None
+    assert [entry["address"] for entry in payload["listen"]] == ["127.0.0.1", "127.0.0.2"]
+    ports = [entry["port"] for entry in payload["listen"]]
+    assert len(set(ports)) == 2
+    pw = tmp_path / "pw"
+    pw.write_text(SECRET + "\n")
+    pw.chmod(0o600)
+    try:
+        for index, (address, port) in enumerate(zip(["127.0.0.1", "127.0.0.2"], ports)):
+            source = tmp_path / f"lane{index}"
+            source.write_text(str(index))
+            done = subprocess.run(["rsync", "-a", f"--password-file={pw}", f"--address={address}", str(source), f"rsync://modelctl@{address}:{port}/push/"], capture_output=True, text=True)
+            assert done.returncode == 0, done.stderr
+            assert (staging / f"lane{index}").read_text() == str(index)
+    finally:
+        stdin.release()
+        thread.join(15)
+    assert not any(_port_open(port) for port in ports)
+
+
+@needs_rsync
+def test_listener_confines_a_hostile_writer_to_the_staging_directory(tmp_path):
+    cache = _local_cache(tmp_path)
+    staging = _staging(cache)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = tmp_path / "evil"
+    source.mkdir()
+    (source / "f").write_text("one")
+    thread, stdin, payload, errors = _serve_in_thread(cache, staging, binds=["127.0.0.1"], allows=["127.0.0.1"], streams=4)
+    assert errors == [] and payload is not None
+    port = payload["listen"][0]["port"]
+    url = f"rsync://modelctl@127.0.0.1:{port}/push/"
+    pw = tmp_path / "pw"
+    pw.write_text(SECRET + "\n")
+    pw.chmod(0o600)
+
+    def rsync(*args: str):
+        return subprocess.run(["rsync", "-a", f"--password-file={pw}", *args], capture_output=True, text=True)
+
+    try:
+        assert rsync(f"{source}/", url).returncode == 0
+        (source / "f").write_text("two!")
+        rsync("--backup", "--backup-dir=../../../../outside", f"{source}/", url)
+        rsync("--backup", f"--backup-dir={outside}", f"{source}/", url)
+        rsync(f"--temp-dir={outside}", f"{source}/", url)
+        rsync(f"--partial-dir={outside}", f"{source}/", url)
+        rsync(str(source / "f"), f"rsync://modelctl@127.0.0.1:{port}/push/../../outside/x")
+        # A symlink out of the module, then a write "through" it.
+        (source / "link").symlink_to(outside)
+        rsync(f"{source}/", url)
+        through = tmp_path / "through"
+        (through / "link").mkdir(parents=True)
+        (through / "link" / "pwn").write_text("x")
+        rsync("--keep-dirlinks", f"{through}/", url)
+    finally:
+        stdin.release()
+        thread.join(15)
+    assert list(outside.iterdir()) == []
+    link = staging / "link"
+    assert not link.is_symlink() or not Path(str(link.readlink())).is_absolute() or str(link.readlink()).startswith("/rsyncd-munged/")
+
+
+def _listen_cli(cache: Path, staging: Path, *extra: str) -> subprocess.Popen:
+    process = subprocess.Popen(
+        [sys.executable, "-m", "modelctl", "receive-listen", "--cache-dir", str(cache), "--staging", str(staging), "--bind", "127.0.0.1", "--allow", "127.0.0.1", *extra],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    process.stdin.write(SECRET + "\n")
+    process.stdin.flush()
+    return process
+
+
+@needs_rsync
+@pytest.mark.parametrize("ending", ["stdin-eof", "sigterm", "sighup", "timeout"])
+def test_listen_cli_always_takes_the_listener_and_its_files_down(tmp_path, ending):
+    """The real command, with a real pipe on stdin, ended every way it can end."""
+    import signal as signals
+
+    cache = _local_cache(tmp_path)
+    staging = _staging(cache)
+    process = _listen_cli(cache, staging, *(["--timeout", "1"] if ending == "timeout" else []))
+    try:
+        port = json.loads(process.stdout.readline())["listen"][0]["port"]
+        assert _port_open(port)
+        if ending == "stdin-eof":
+            process.stdin.close()
+        elif ending == "sigterm":
+            process.send_signal(signals.SIGTERM)
+        elif ending == "sighup":
+            process.send_signal(signals.SIGHUP)
+        code = process.wait(timeout=20)
+        stderr = process.stderr.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+    assert not _port_open(port)
+    assert list(Path(tempfile.gettempdir()).glob("modelctl-listen-*")) == []
+    # A clean end, not an interpreter crash on a blocked stdin reader.
+    assert "Fatal Python error" not in stderr
+    assert code == {"stdin-eof": 0, "sigterm": 143, "sighup": 129}.get(ending, code)
+    if ending == "timeout":
+        assert code != 0 and "timed out" in stderr
+
+
+@needs_rsync
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="parent-death signal is Linux-only")
+def test_daemon_dies_when_the_listen_process_is_killed(tmp_path):
+    cache = _local_cache(tmp_path)
+    staging = _staging(cache)
+    process = _listen_cli(cache, staging)
+    try:
+        port = json.loads(process.stdout.readline())["listen"][0]["port"]
+        assert _port_open(port)
+        process.kill()  # no cleanup code runs
+        process.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while _port_open(port) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _port_open(port)
+    finally:
+        if process.poll() is None:
+            process.kill()

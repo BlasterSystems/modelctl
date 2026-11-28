@@ -23,6 +23,8 @@ import ctypes
 import ipaddress
 import json
 import os
+import re
+import select
 import shutil
 import signal
 import socket
@@ -46,11 +48,17 @@ MAX_TIMEOUT_S = 24 * 3600
 MAX_STREAMS = 64
 _READY_TIMEOUT_S = 10.0
 _STAGING_DIR = ".modelctl-staging"
+#: A transfer's staging entry: ``<40-hex commit>-<selection>``.
+_STAGING_ENTRY_RE = re.compile(r"^[0-9a-f]{40}-[A-Za-z0-9._-]+$")
+#: Characters that would change the meaning of a line in rsyncd.conf.
+_CONFIG_UNSAFE_RE = re.compile(r"[\x00-\x1f%#;]")
 
 
 def validate_listen_address(value: str, *, label: str) -> str:
     """An IP literal a daemon may bind or allow; never a wildcard."""
     try:
+        if "%" in value:  # a scoped IPv6 address names an interface of the sender
+            raise ValueError(value)
         address = ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValidationError(f"{label} must be an IP address, got {value!r}") from exc
@@ -71,6 +79,8 @@ def validate_listen_staging(cache_dir: Path, staging: Path) -> Path:
     parent = resolved.parent
     if (
         resolved != staging
+        or not _STAGING_ENTRY_RE.fullmatch(resolved.name)
+        or _CONFIG_UNSAFE_RE.search(str(resolved))
         or parent.name != _STAGING_DIR
         or parent.parent.parent != cache
         or not parent.parent.name.startswith("models--")
@@ -117,9 +127,16 @@ def _wait_listening(address: str, port: int, process: Any, log: Path) -> None:
             probe.settimeout(0.5)
             try:
                 probe.connect((address, port))
-                return
             except OSError:
                 time.sleep(0.05)
+                continue
+        # Something accepted on the port. It is ours only if our daemon is
+        # still running a moment later: had another process taken the port
+        # first, rsync would have failed to bind and exited by now.
+        time.sleep(0.2)
+        if process.poll() is None:
+            return
+        break
     detail = ""
     try:
         detail = log.read_text(encoding="utf-8", errors="replace").strip()[-400:]
@@ -132,37 +149,96 @@ def _wait_listening(address: str, port: int, process: Any, log: Path) -> None:
 
 
 def _daemon_config(
-    workdir: Path, staging: Path, allows: list[str], streams: int
+    workdir: Path, staging: Path, allows: list[str], streams: int, secrets: Path
 ) -> Path:
+    """One daemon's private configuration. Each daemon gets its own directory:
+    rsync locks its pid and lock files, so two daemons cannot share them."""
+    lines = [
+        f"log file = {workdir / 'rsyncd.log'}",
+        f"lock file = {workdir / 'rsyncd.lock'}",
+        "use chroot = no",
+        "reverse lookup = no",
+        "timeout = 600",
+        f"max connections = {streams}",
+    ]
+    if os.geteuid() == 0:
+        # A daemon started by root would otherwise drop to "nobody" and could
+        # not write into root's cache. Keep the invoking user, as over ssh.
+        lines += [f"uid = {os.geteuid()}", f"gid = {os.getegid()}"]
+    lines += [
+        f"[{RSYNC_MODULE}]",
+        f"    path = {staging}",
+        "    read only = no",
+        "    write only = yes",
+        "    list = no",
+        "    numeric ids = yes",
+        "    munge symlinks = yes",
+        f"    auth users = {RSYNC_USER}",
+        f"    secrets file = {secrets}",
+        "    strict modes = yes",
+        f"    hosts allow = {' '.join(allows)}",
+        "    hosts deny = *",
+        "",
+    ]
     config = workdir / "rsyncd.conf"
-    config.write_text(
-        "\n".join(
-            [
-                f"log file = {workdir / 'rsyncd.log'}",
-                f"pid file = {workdir / 'rsyncd.pid'}",
-                f"lock file = {workdir / 'rsyncd.lock'}",
-                "use chroot = no",
-                "reverse lookup = no",
-                "timeout = 600",
-                f"max connections = {streams}",
-                f"[{RSYNC_MODULE}]",
-                f"    path = {staging}",
-                "    read only = no",
-                "    write only = yes",
-                "    list = no",
-                "    numeric ids = yes",
-                "    munge symlinks = yes",
-                f"    auth users = {RSYNC_USER}",
-                f"    secrets file = {workdir / 'secrets'}",
-                "    strict modes = yes",
-                f"    hosts allow = {' '.join(allows)}",
-                "    hosts deny = *",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    config.write_text("\n".join(lines), encoding="utf-8")
     return config
+
+
+def _stop_daemons(daemons: list[Any]) -> None:
+    """Stop each daemon with its whole process group: rsync forks one child
+    per connection, and a connection must not keep writing after the
+    listener is gone."""
+    for process in daemons:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (OSError, AttributeError):
+            if process.poll() is None:
+                process.terminate()
+    for process in daemons:
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (OSError, AttributeError):
+                process.kill()
+
+
+def _wait_for_end(stdin: TextIO, daemons: list[Any], timeout: int) -> None:
+    """Block until stdin closes (the ssh session ended). Raises on the hard
+    timeout or when a daemon exits early."""
+    deadline = time.monotonic() + timeout
+    try:
+        descriptor: int | None = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        descriptor = None
+    closed = threading.Event()
+    if descriptor is None:
+        # No real file descriptor (tests): drain on a helper thread.
+        def _drain() -> None:
+            try:
+                while stdin.read(4096):
+                    pass
+            except (OSError, ValueError):
+                pass
+            closed.set()
+
+        threading.Thread(target=_drain, daemon=True).start()
+    while True:
+        if descriptor is None:
+            if closed.wait(0.2):
+                return
+        else:
+            # Polling the descriptor keeps the main thread in charge, so a
+            # signal or the timeout can end the process cleanly.
+            ready, _, _ = select.select([descriptor], [], [], 0.2)
+            if ready and not os.read(descriptor, 4096):
+                return
+        if time.monotonic() >= deadline:
+            raise ModelctlError(f"receive-listen timed out after {timeout} seconds")
+        if any(process.poll() is not None for process in daemons):
+            raise ModelctlError("the rsync daemon exited before the transfer ended")
 
 
 def serve_receive(
@@ -206,12 +282,13 @@ def serve_receive(
         descriptor = os.open(secrets, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(f"{RSYNC_USER}:{secret}\n")
-        config = _daemon_config(workdir, resolved, allow_addresses, streams)
-        log = workdir / "rsyncd.log"
-
         listening: list[dict[str, Any]] = []
         taken: set[int] = set()
-        for address in bind_addresses:
+        for index, address in enumerate(bind_addresses):
+            daemon_dir = workdir / f"daemon-{index}"
+            daemon_dir.mkdir(mode=0o700)
+            config = _daemon_config(daemon_dir, resolved, allow_addresses, streams, secrets)
+            log = daemon_dir / "rsyncd.log"
             port = _free_port(address, taken)
             taken.add(port)
             process = popen(
@@ -227,6 +304,7 @@ def serve_receive(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 preexec_fn=_die_with_parent,
+                start_new_session=True,
             )
             daemons.append(process)
             _wait_listening(address, port, process, log)
@@ -246,30 +324,7 @@ def serve_receive(
         stdout.flush()
 
         # The ssh session is the lease: when the pusher goes away, so do we.
-        closed = threading.Event()
-
-        def _drain() -> None:
-            try:
-                while stdin.read(4096):
-                    pass
-            except (OSError, ValueError):
-                pass
-            closed.set()
-
-        threading.Thread(target=_drain, daemon=True).start()
-        deadline = time.monotonic() + timeout
-        while not closed.wait(0.2):
-            if time.monotonic() >= deadline:
-                raise ModelctlError(f"receive-listen timed out after {timeout} seconds")
-            if any(process.poll() is not None for process in daemons):
-                raise ModelctlError("the rsync daemon exited before the transfer ended")
+        _wait_for_end(stdin, daemons, timeout)
     finally:
-        for process in daemons:
-            if process.poll() is None:
-                process.terminate()
-        for process in daemons:
-            try:
-                process.wait(timeout=5)
-            except Exception:
-                process.kill()
+        _stop_daemons(daemons)
         shutil.rmtree(workdir, ignore_errors=True)

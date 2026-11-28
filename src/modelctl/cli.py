@@ -1373,6 +1373,13 @@ def run(argv: list[str] | None = None) -> int:
         return 0 if result.verified else 1
 
     if args.command == "push":
+        # A cancel (SIGTERM) or a lost terminal must run push's cleanup: the
+        # transfer secret's file is removed and the remote listener released.
+        def _cancel(signum: int, frame: object) -> None:
+            raise SystemExit(128 + signum)
+
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, _cancel)
         hosts = args.host
         result = push_model(
             _cache_dir(args.cache_dir),

@@ -15,8 +15,10 @@ This project follows semantic versioning.
   and requires a random per-transfer secret sent over ssh. It stops when the
   push ends, is cancelled, loses its ssh session, or reaches its timeout.
   **The data is not encrypted in transit**; it is meant for a private
-  point-to-point network. A remote on an older modelctl is pushed to over
-  ssh. `receive-cache --probe` now lists the transports a host offers.
+  point-to-point network. Only the repository files use that path: the object
+  metadata and the ETags used to verify them follow over ssh after the
+  listener is closed. A remote on an older modelctl, or one where no listener
+  can be opened, is pushed to over ssh. `receive-cache --probe` now lists the transports a host offers.
 
 ### Changed
 
