@@ -1092,7 +1092,9 @@ done/total, speed, queue entry) for hub-side download tracking was added in
 Face cache entry as a modelctl registration without transferring it, was
 added in `0.23.0`. A store free-space floor for `download` and `queue`
 (`--min-free-bytes`) and the `prune-cleanup-quarantine` verb for interrupted
-cleanup debris were added in `0.24.0`.
+cleanup debris were added in `0.24.0`. Speculative draft companions beyond
+MTP were added in `0.25.0`, and `sync-local` on mounts that hide the store's
+symlinks was fixed in `0.25.1`.
 
 `src/modelctl/__init__.py` is the single version source. Hatch reads it when
 building the package, and `modelctl --version` imports the same value so package
